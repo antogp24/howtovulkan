@@ -103,17 +103,12 @@ if(WIN32)
 endif()
 set_target_properties(${NAME} PROPERTIES
   DEBUGGER_WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  CXX_SCAN_FOR_MODULES OFF
+  CXX_SCAN_FOR_MODULES OFF # Assumes that the project never uses C++ modules.
 )
 target_compile_features(${NAME} PRIVATE cxx_std_23)
 target_link_libraries(${NAME} PRIVATE SDL3::SDL3 ktx ${Slang_LIBRARY})
 if(NOT WIN32)
   target_link_libraries(${NAME} PRIVATE glm::glm-header-only)
-endif()
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  target_compile_options(${NAME} PRIVATE -ftime-trace)
-elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  target_compile_options(${NAME} PRIVATE -ftime-report)
 endif()
 target_precompile_headers(${NAME} PRIVATE
   <vulkan/vulkan.h>
@@ -130,11 +125,13 @@ target_precompile_headers(${NAME} PRIVATE
   <ktxvulkan.h>
   <tiny_obj_loader.h>
 
-  <vector>
   <array>
-  <string>
-  <print>
+  <cassert>
   <filesystem>
+  <format>
+  <print>
+  <string>
+  <vector>
 )
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")

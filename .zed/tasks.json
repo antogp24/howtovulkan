@@ -3,6 +3,6 @@
   {
     "label": "build",
     "command": "cmake",
-    "args": ["--build", "cmake-build-debug"],
+    "args": ["--build", "cmake-build-debug", "--parallel"],
   },
 ]

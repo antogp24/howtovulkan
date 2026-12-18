@@ -12,11 +12,13 @@
 #include <ktxvulkan.h>
 #include <tiny_obj_loader.h>
 
-#include <vector>
 #include <array>
-#include <string>
-#include <print>
+#include <cassert>
 #include <filesystem>
+#include <format>
+#include <print>
+#include <string>
+#include <vector>
 
 #define UTIL_CHECK(expr) util::check(#expr, __FILE__, __LINE__, (expr))
 
@@ -52,11 +54,20 @@ struct Shader_Data_Buffer {
     VkDeviceAddress deviceAddress;
 };
 
+struct Texture {
+    VmaAllocation allocation;
+    VkImage image;
+    VkImageView view;
+    VkSampler sampler;
+};
+
 struct App_Vulkan_Context {
     VkInstance instance;
+    std::vector<VkPhysicalDevice> physicalDevices;
     VkPhysicalDevice physicalDevice;
     VkDevice device;
     VkQueue queue;
+    uint32_t queueFamilyIndex;
     VmaAllocator allocator;
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
@@ -70,6 +81,10 @@ struct App_Vulkan_Context {
     VkFence fences[MAX_FRAMES_IN_FLIGHT];
     VkSemaphore imageAcquiredSemaphores[MAX_FRAMES_IN_FLIGHT];
     std::vector<VkSemaphore> renderCompleteSemaphores;
+    VkCommandPool commandPool;
+    VkDescriptorPool descriptorPool;
+    VkDescriptorSetLayout descriptorSetLayoutTex;
+    VkDescriptorSet descriptorSetTex;
 };
 
 struct Window_Size {
@@ -133,18 +148,16 @@ int main() {
         volkLoadInstance(vk.instance);
     }
 
-    std::vector<VkPhysicalDevice> physicalDevices;
-
     // Device selection
     {
         uint32_t physicalDeviceCount = 0;
         UTIL_CHECK(vkEnumeratePhysicalDevices(vk.instance, &physicalDeviceCount, nullptr));
-        physicalDevices.resize(physicalDeviceCount);
-        UTIL_CHECK(vkEnumeratePhysicalDevices(vk.instance, &physicalDeviceCount, physicalDevices.data()));
+        vk.physicalDevices.resize(physicalDeviceCount);
+        UTIL_CHECK(vkEnumeratePhysicalDevices(vk.instance, &physicalDeviceCount, vk.physicalDevices.data()));
 
         // NOTE: For simplicity pick the first GPU. In a more complex codebase, this would try to select the discrete GPU.
         uint32_t physicalDeviceIndex = 0;
-        vk.physicalDevice = physicalDevices[physicalDeviceIndex];
+        vk.physicalDevice = vk.physicalDevices[physicalDeviceIndex];
 
         VkPhysicalDeviceProperties2 deviceProperties = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -156,19 +169,18 @@ int main() {
         vkGetPhysicalDeviceQueueFamilyProperties(vk.physicalDevice, &queueFamilyCount, nullptr);
         std::vector<VkQueueFamilyProperties> queueFamilies;
         vkGetPhysicalDeviceQueueFamilyProperties(vk.physicalDevice, &queueFamilyCount, queueFamilies.data());
-        uint32_t queueFamilyIndex = 0;
         for (size_t i = 0; i < queueFamilies.size(); ++i) {
             if (queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-                queueFamilyIndex = i;
+                vk.queueFamilyIndex = i;
                 break;
             }
         }
-        UTIL_CHECK(SDL_Vulkan_GetPresentationSupport(vk.instance, vk.physicalDevice, queueFamilyIndex));
+        UTIL_CHECK(SDL_Vulkan_GetPresentationSupport(vk.instance, vk.physicalDevice, vk.queueFamilyIndex));
 
         constexpr float queueFamilyPriority = 1.0f;
         VkDeviceQueueCreateInfo queueCreateInfo = {
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = queueFamilyIndex,
+            .queueFamilyIndex = vk.queueFamilyIndex,
             .queueCount = 1,
             .pQueuePriorities = &queueFamilyPriority,
         };
@@ -205,7 +217,7 @@ int main() {
         };
         UTIL_CHECK(vkCreateDevice(vk.physicalDevice, &deviceCreateInfo, nullptr, &vk.device));
 
-        vkGetDeviceQueue(vk.device, queueFamilyIndex, 0, &vk.queue);
+        vkGetDeviceQueue(vk.device, vk.queueFamilyIndex, 0, &vk.queue);
     }
 
     // Setting up VMA
@@ -445,6 +457,339 @@ int main() {
         for (auto& semaphore : vk.renderCompleteSemaphores) {
             UTIL_CHECK(vkCreateSemaphore(vk.device, &semaphoreCreateInfo, nullptr, &semaphore));
         }
+    }
+
+    // Command pool
+    {
+        VkCommandPoolCreateInfo commandPoolCI = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = vk.queueFamilyIndex,
+        };
+        UTIL_CHECK(vkCreateCommandPool(vk.device, &commandPoolCI, nullptr, &vk.commandPool));
+
+        VkCommandBufferAllocateInfo commandBufferAllocCI = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = vk.commandPool,
+            .commandBufferCount = MAX_FRAMES_IN_FLIGHT,
+        };
+        UTIL_CHECK(vkAllocateCommandBuffers(vk.device, &commandBufferAllocCI, vk.commandBuffers));
+    }
+
+    // Loading textures
+    Texture textures[3];
+    VkDescriptorImageInfo textureDescriptors[3];
+    {
+        for (size_t textureIndex = 0; textureIndex < std::size(textures); ++textureIndex) {
+            ktxTexture *textureKtx = nullptr;
+            std::string filename = std::format("assets/suzanne{}.ktx", textureIndex);
+            KTX_error_code ret = ktxTexture_CreateFromNamedFile(filename.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &textureKtx);
+            assert(ret == KTX_SUCCESS);
+
+            VkImageCreateInfo texImgCI = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = ktxTexture_GetVkFormat(textureKtx),
+                .extent = {
+                    .width = textureKtx->baseWidth,
+                    .height = textureKtx->baseHeight,
+                    .depth = 1,
+                },
+                .mipLevels = textureKtx->numLevels,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            };
+            VmaAllocationCreateInfo texImageAllocCI = { .usage = VMA_MEMORY_USAGE_AUTO };
+            UTIL_CHECK(vmaCreateImage(vk.allocator, &texImgCI, &texImageAllocCI, &textures[textureIndex].image, &textures[textureIndex].allocation, nullptr));
+
+            VkImageViewCreateInfo texViewCI = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = textures[textureIndex].image,
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = texImgCI.format,
+                .subresourceRange = {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .levelCount = textureKtx->numLevels,
+                    .layerCount = 1,
+                }
+            };
+            UTIL_CHECK(vkCreateImageView(vk.device, &texViewCI, nullptr, &textures[textureIndex].view));
+
+            // NOTE: This is the reason why the following code is tedious:
+            //   Unlike buffers, we can't simply memcpy data to an image.
+            //   That's because optimal tiling stores texels in a hardware-specific layout and we have no way to convert to that.
+            //   Instead we have to create an intermediate buffer that we copy the data to, and then issue a command to the GPU
+            //   that copies this buffer to the image, doing the conversion in turn.
+
+            // Creating a buffer into which the raw texture data is written.
+            VkBuffer imgSrcBuffer = {};
+            VmaAllocation imgSrcAllocation = {};
+            VkBufferCreateInfo imgSrcBufferCI = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = (uint32_t)textureKtx->dataSize,
+                .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            };
+            VmaAllocationCreateInfo imgSrcAllocCI = {
+                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                .usage = VMA_MEMORY_USAGE_AUTO,
+            };
+            VmaAllocationInfo imgSrcAllocInfo = {};
+            UTIL_CHECK(vmaCreateBuffer(vk.allocator, &imgSrcBufferCI, &imgSrcAllocCI, &imgSrcBuffer, &imgSrcAllocation, &imgSrcAllocInfo));
+            memcpy(imgSrcAllocInfo.pMappedData, textureKtx->pData, textureKtx->dataSize);
+
+            // Creating a fence, used to wait for the command buffer to finish execution.
+            VkFenceCreateInfo fenceOneTimeCI = {
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            };
+            VkFence fenceOneTime = {};
+            UTIL_CHECK(vkCreateFence(vk.device, &fenceOneTimeCI, nullptr, &fenceOneTime));
+
+            // Creating a command buffer, for uploading the image data to the GPU.
+            VkCommandBuffer cbOneTime = {};
+            VkCommandBufferAllocateInfo cbOneTimeAllocInfo = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = vk.commandPool,
+                .commandBufferCount = 1,
+            };
+            UTIL_CHECK(vkAllocateCommandBuffers(vk.device, &cbOneTimeAllocInfo, &cbOneTime));
+
+            // The start of recording commands into the buffer.
+            VkCommandBufferBeginInfo cbOneTimeBI = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            };
+            UTIL_CHECK(vkBeginCommandBuffer(cbOneTime, &cbOneTimeBI));
+
+            // See https://docs.vulkan.org/spec/latest/chapters/resources.html#resources-image-layouts
+            // The layout specifies what operations are possible with an image.
+            // Changing the image layout is done via a pipeline barrier.
+            //
+            //   This barrier transitions all mip levels of the texture image from the initial
+            //   undefined layout to a layout that allows us to transfer data to it.
+            VkImageMemoryBarrier2 barrierTexImage = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                .srcAccessMask = VK_ACCESS_2_NONE,
+                .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .image = textures[textureIndex].image,
+                .subresourceRange = {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .levelCount = textureKtx->numLevels,
+                    .layerCount = 1,
+                },
+            };
+            VkDependencyInfo barrierTexInfo = {
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .imageMemoryBarrierCount = 1,
+                .pImageMemoryBarriers = &barrierTexImage,
+            };
+            vkCmdPipelineBarrier2(cbOneTime, &barrierTexInfo);
+
+            // Copying the specified regions from the image source buffer into the texture image.
+            std::vector<VkBufferImageCopy> copyRegions(textureKtx->numLevels);
+            for (uint32_t level = 0; level < textureKtx->numLevels; level++) {
+                ktx_size_t mipOffset = 0;
+                KTX_error_code ret = ktxTexture_GetImageOffset(textureKtx, level, 0, 0, &mipOffset);
+                copyRegions[level] = {
+                    .bufferOffset = mipOffset,
+                    .imageSubresource = {
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .mipLevel = (uint32_t)level,
+                        .layerCount = 1,
+                    },
+                    .imageExtent = {
+                        .width = textureKtx->baseWidth >> level,
+                        .height = textureKtx->baseHeight >> level,
+                        .depth = 1,
+                    },
+                };
+            }
+            vkCmdCopyBufferToImage(
+                cbOneTime,
+                imgSrcBuffer,
+                textures[textureIndex].image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                (uint32_t)copyRegions.size(), copyRegions.data()
+            );
+
+            // This pipeline barrier transitions the mip levels from transfer
+            // destination to a layout we can read from in our shader.
+            VkImageMemoryBarrier2 barrierTexRead = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+                .image = textures[textureIndex].image,
+                .subresourceRange = {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .levelCount = textureKtx->numLevels,
+                    .layerCount = 1,
+                },
+            };
+            barrierTexInfo.pImageMemoryBarriers = &barrierTexRead;
+            vkCmdPipelineBarrier2(cbOneTime, &barrierTexInfo);
+
+            // The end of recording commands into the command buffer.
+            UTIL_CHECK(vkEndCommandBuffer(cbOneTime));
+
+            // Submitting the command buffer and waiting for it to finish.
+            VkCommandBufferSubmitInfo cbOneTimeSubmitInfo = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                .commandBuffer = cbOneTime,
+            };
+            VkSubmitInfo2 oneTimeSI = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                .commandBufferInfoCount = 1,
+                .pCommandBufferInfos = &cbOneTimeSubmitInfo,
+            };
+            UTIL_CHECK(vkQueueSubmit2(vk.queue, 1, &oneTimeSI, fenceOneTime));
+            UTIL_CHECK(vkWaitForFences(vk.device, 1, &fenceOneTime, VK_TRUE, UINT64_MAX));
+
+            VkSamplerCreateInfo samplerCI = {
+                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                .magFilter = VK_FILTER_LINEAR,
+                .minFilter = VK_FILTER_LINEAR,
+                .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                .anisotropyEnable = VK_TRUE,
+                .maxAnisotropy = 8.0f, // 8 is a widely supported value for max anisotropy.
+                .maxLod = (float)textureKtx->numLevels,
+            };
+            UTIL_CHECK(vkCreateSampler(vk.device, &samplerCI, nullptr, &textures[textureIndex].sampler));
+
+            textureDescriptors[textureIndex] = VkDescriptorImageInfo{
+                .sampler = textures[textureIndex].sampler,
+                .imageView = textures[textureIndex].view,
+                .imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+            };
+            ktxTexture_Destroy(textureKtx);
+        }
+
+        // The descriptor set layout defines the interface between the application and the shader.
+        // The bindings flags are used to enable a variable number of descriptors (one per texture), as part of descriptor indexing.
+        // Each image corresponds to one sampler. This is specified in the descriptor type.
+        //   NOTE: This is fine for this app, but in some cases it is preferred to separate them:
+        //     - To save memory when there are many textures.
+        //     - To be able to dynamically use different sampling options.
+        // Textures are expected to only be accessed in the fragment shader. That is specified in the stage flags.
+        VkDescriptorBindingFlags descVariableFlag = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo descBindingFlags = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindingFlags = &descVariableFlag,
+        };
+        VkDescriptorSetLayoutBinding descLayoutBindingTex = {
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = (uint32_t)std::size(textures),
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        };
+        VkDescriptorSetLayoutCreateInfo descLayoutTexCI = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .pNext = &descBindingFlags,
+            .bindingCount = 1,
+            .pBindings = &descLayoutBindingTex,
+        };
+        UTIL_CHECK(vkCreateDescriptorSetLayout(vk.device, &descLayoutTexCI, nullptr, &vk.descriptorSetLayoutTex));
+
+        // The number of descriptor types must be specified here upfront.
+        //   In this case one descriptor per combined image and sampler.
+        // We also have to specify how many *descriptor sets* (not descriptors) we want to allocate via maxSets.
+        //   It's one, because with descriptor indexing, we use an array of combined image and samplers.
+        //   It's also only ever accessed by the GPU, so there is no need to duplicate it per maximum frames in flight.
+        //
+        // NOTE: Getting pool size right is important, as allocations beyond the requested counts will fail.
+        VkDescriptorPoolSize poolSize = {
+            .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = (uint32_t)std::size(textures),
+        };
+        VkDescriptorPoolCreateInfo descPoolCI = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 1,
+            .poolSizeCount = 1,
+            .pPoolSizes = &poolSize,
+        };
+        UTIL_CHECK(vkCreateDescriptorPool(vk.device, &descPoolCI, nullptr, &vk.descriptorPool));
+
+        // Allocating the descriptor set from the  pool.
+        // While the descriptor set layout defines the interface, the descriptor contains the actual descriptor data.
+        // The reason that layouts and sets are split is because you can mix layouts and re-use them for different descriptor sets.
+        uint32_t variableDescCount = std::size(textures);
+        VkDescriptorSetVariableDescriptorCountAllocateInfo variableDescCountAI = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO_EXT,
+            .descriptorSetCount = 1,
+            .pDescriptorCounts = &variableDescCount,
+        };
+        VkDescriptorSetAllocateInfo texDescSetAlloc = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .pNext = &variableDescCountAI,
+            .descriptorPool = vk.descriptorPool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &vk.descriptorSetLayoutTex,
+        };
+        UTIL_CHECK(vkAllocateDescriptorSets(vk.device, &texDescSetAlloc, &vk.descriptorSetTex));
+
+        // The allocated descriptor set is uninitialized and needs to be backed with data before accessing it in a shader.
+        VkWriteDescriptorSet writeDescSet = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = vk.descriptorSetTex,
+            .dstBinding = 0,
+            .descriptorCount = (uint32_t)std::size(textureDescriptors),
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = textureDescriptors,
+        };
+        vkUpdateDescriptorSets(vk.device, 1, &writeDescSet, 0, nullptr);
+    }
+
+    // Shaders
+    {
+        // Initializing slang shader compiler for shader compilation at runtime.
+        Slang::ComPtr<slang::IGlobalSession> slangGlobalSession = nullptr;
+        slang::createGlobalSession(slangGlobalSession.writeRef());
+
+        // Configuring and creating the slang session.
+        slang::TargetDesc slangTargets[] = {
+            slang::TargetDesc{
+                .format = SLANG_SPIRV,
+                .profile = slangGlobalSession->findProfile("spirv_1_4"),
+            },
+        };
+        slang::CompilerOptionEntry slangOptions[] = {
+            {
+                .name = slang::CompilerOptionName::EmitSpirvDirectly,
+                .value = { .kind = slang::CompilerOptionValueKind::Int, .intValue0 = 1 },
+            },
+        };
+        slang::SessionDesc slangSessionDesc = {
+            .targets = slangTargets,
+            .targetCount = (SlangInt)std::size(slangTargets),
+            .defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR,
+            .compilerOptionEntries = slangOptions,
+            .compilerOptionEntryCount = (uint32_t)std::size(slangOptions),
+        };
+        Slang::ComPtr<slang::ISession> slangSession;
+        slangGlobalSession->createSession(slangSessionDesc, slangSession.writeRef());
+
+        // Loading the shader source code and compiling it into a spirv slang module.
+        Slang::ComPtr<slang::IModule> slangModule(slangSession->loadModuleFromSource("triangle", "assets/shader.slang", nullptr, nullptr));
+        Slang::ComPtr<ISlangBlob> spirv;
+        slangModule->getTargetCode(0, spirv.writeRef());
+
+        // Creating the shader module.
+        VkShaderModuleCreateInfo shaderModuleCI = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = spirv->getBufferSize(),
+            .pCode = (uint32_t*)spirv->getBufferPointer(),
+        };
+        VkShaderModule shaderModule = {};
+        UTIL_CHECK(vkCreateShaderModule(vk.device, &shaderModuleCI, nullptr, &shaderModule));
     }
 
     return 0;
