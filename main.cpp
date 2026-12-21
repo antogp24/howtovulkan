@@ -21,27 +21,18 @@
 #include <vulkan/vulkan_core.h>
 
 #define UTIL_CHECK(expr) util::check(#expr, __FILE__, __LINE__, (expr))
-//#define LOG_SUCCEEDING_CALLS
 
 namespace util {
     void check(const char *expression, const char *file, int line, VkResult result) {
         if (result != VK_SUCCESS) {
             std::print(stderr, "{}:{}: [ERROR]: Vulkan call {} failed.\n", file, line, expression);
             std::exit(result);
-        } else {
-#ifdef LOG_SUCCEEDING_CALLS
-            std::print("[INFO]: {} succeeded.\n", expression);
-#endif
         }
     }
     void check(const char *expression, const char *file, int line, bool result) {
         if (!result) {
             std::print(stderr, "{}:{}: [ERROR]: The expression {} is false.\n", file, line, expression);
             std::exit(result);
-        } else {
-#ifdef LOG_SUCCEEDING_CALLS
-            std::print("[INFO]: {} succeeded.\n", expression);
-#endif
         }
     }
 };
@@ -64,6 +55,7 @@ struct Texture {
 
 struct App_Vulkan_Context {
     VkInstance instance;
+    VkDebugUtilsMessengerEXT debugMessenger;
     std::vector<VkPhysicalDevice> physicalDevices;
     VkPhysicalDevice physicalDevice;
     VkDevice device;
@@ -132,6 +124,37 @@ struct Suzanne {
     VkShaderModule shaderModule;
 };
 
+VKAPI_ATTR VkBool32 VKAPI_CALL myVkDebugCallback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT type,
+    VkDebugUtilsMessengerCallbackDataEXT const* callbackData,
+    void* userData)
+{
+    const char *severityCstr;
+    switch (severity) {
+        case VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT: severityCstr = "VERBOSE"; break;
+        case VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT:    severityCstr = "INFO";    break;
+        case VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT: severityCstr = "WARNING"; break;
+        case VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT:   severityCstr = "ERROR";   break;
+        default: severityCstr = nullptr;
+    }
+
+    const char *typeCstr;
+    switch (type) {
+        case VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT:                typeCstr = "GENERAL";                break;
+        case VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT:             typeCstr = "VALIDATION";             break;
+        case VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT:            typeCstr = "PERFORMANCE";            break;
+        case VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT: typeCstr = "DEVICE_ADDRESS_BINDING"; break;
+        default: typeCstr = nullptr;
+    }
+
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
+        std::println(stderr, "[VK_VALIDATION][{}] {}", severityCstr, callbackData->pMessage);
+    }
+
+    return VK_FALSE;
+}
+
 int main() {
     UTIL_CHECK(SDL_Init(SDL_INIT_VIDEO));
     UTIL_CHECK(SDL_Vulkan_LoadLibrary(nullptr));
@@ -141,24 +164,44 @@ int main() {
 
     // Instance
     {
+        uint32_t instanceExtensionsCount = 0;
+        char const* const* instanceExtensions = SDL_Vulkan_GetInstanceExtensions(&instanceExtensionsCount);
+
+        char const* layers[] = { "VK_LAYER_KHRONOS_validation" };
+
+        std::vector<const char*> extensions(instanceExtensions, instanceExtensions + instanceExtensionsCount);
+        extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+
         VkApplicationInfo appInfo = {
             .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
             .pApplicationName = "How To Vulkan",
             .apiVersion = VK_API_VERSION_1_3,
         };
-        uint32_t instanceExtensionsCount = 0;
-        char const* const* instanceExtensions = SDL_Vulkan_GetInstanceExtensions(&instanceExtensionsCount);
-        char const* layers[] = { "VK_LAYER_KHRONOS_validation" };
-        const VkInstanceCreateInfo instanceCreateInfo = {
+        VkInstanceCreateInfo instanceCreateInfo = {
             .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             .pApplicationInfo = &appInfo,
             .enabledLayerCount = std::size(layers),
             .ppEnabledLayerNames = layers,
-            .enabledExtensionCount = instanceExtensionsCount,
-            .ppEnabledExtensionNames = instanceExtensions,
+            .enabledExtensionCount = (uint32_t)extensions.size(),
+            .ppEnabledExtensionNames = extensions.data(),
         };
         UTIL_CHECK(vkCreateInstance(&instanceCreateInfo, nullptr, &vk.instance));
         volkLoadInstance(vk.instance);
+
+        VkDebugUtilsMessengerCreateInfoEXT debugInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+            .messageSeverity =
+                VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
+                VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+                VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+            .messageType =
+                VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+            .pfnUserCallback = myVkDebugCallback,
+        };
+        UTIL_CHECK(vkCreateDebugUtilsMessengerEXT(vk.instance, &debugInfo, nullptr, &vk.debugMessenger));
     }
 
     // Device selection
@@ -216,7 +259,7 @@ int main() {
             .dynamicRendering = true,
         };
         VkPhysicalDeviceFeatures enabledVk10Features = {
-            .samplerAnisotropy = VK_TRUE
+            .samplerAnisotropy = VK_TRUE,
         };
 
         VkDeviceCreateInfo deviceCreateInfo = {
@@ -344,6 +387,7 @@ int main() {
             .usage = VMA_MEMORY_USAGE_AUTO,
         };
         UTIL_CHECK(vmaCreateImage(vk.allocator, &vk.depthImageCI, &allocCreateInfo, &vk.depthImage, &vk.depthImageAllocation, nullptr));
+        vmaSetAllocationName(vk.allocator, vk.depthImageAllocation, "vk.depthImageAllocation");
         VkImageViewCreateInfo depthViewCreateInfo = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = vk.depthImage,
@@ -420,6 +464,7 @@ int main() {
         };
         VmaAllocationInfo vertexBufferAllocInfo = {};
         UTIL_CHECK(vmaCreateBuffer(vk.allocator, &bufferCreateInfo, &vertexBufferAllocCreateInfo, &suzanne.vertexBuffer, &suzanne.vertexBufferAllocation, &vertexBufferAllocInfo));
+        vmaSetAllocationName(vk.allocator, suzanne.vertexBufferAllocation, "suzanne.vertexBufferAllocation");
         memcpy(vertexBufferAllocInfo.pMappedData, suzanne.vertices.data(), vertexBufferSize);
         memcpy((uint8_t*)vertexBufferAllocInfo.pMappedData + vertexBufferSize, suzanne.indices.data(), indexBufferSize);
 
@@ -444,6 +489,7 @@ int main() {
                 &vk.shaderDataBuffers[i].allocation,
                 &vk.shaderDataBuffers[i].allocationInfo
             ));
+            vmaSetAllocationName(vk.allocator, vk.shaderDataBuffers[i].allocation, "vk.shaderDataBuffers[i].allocation");
       		VkBufferDeviceAddressInfo bufferDeviceAddressInfo = {
                 .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
                 .buffer = vk.shaderDataBuffers[i].buffer,
@@ -489,8 +535,8 @@ int main() {
     }
 
     // Loading textures
-    Texture textures[3];
-    VkDescriptorImageInfo textureDescriptors[3];
+    Texture textures[SUZANNE_MODEL_COUNT];
+    VkDescriptorImageInfo textureDescriptors[SUZANNE_MODEL_COUNT];
     {
         for (size_t textureIndex = 0; textureIndex < std::size(textures); ++textureIndex) {
             ktxTexture *textureKtx = nullptr;
@@ -516,6 +562,7 @@ int main() {
             };
             VmaAllocationCreateInfo texImageAllocCI = { .usage = VMA_MEMORY_USAGE_AUTO };
             UTIL_CHECK(vmaCreateImage(vk.allocator, &texImgCI, &texImageAllocCI, &textures[textureIndex].image, &textures[textureIndex].allocation, nullptr));
+            vmaSetAllocationName(vk.allocator, textures[textureIndex].allocation, std::format("textures[{}].allocation", textureIndex).c_str());
 
             VkImageViewCreateInfo texViewCI = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -550,6 +597,7 @@ int main() {
             };
             VmaAllocationInfo imgSrcAllocInfo = {};
             UTIL_CHECK(vmaCreateBuffer(vk.allocator, &imgSrcBufferCI, &imgSrcAllocCI, &imgSrcBuffer, &imgSrcAllocation, &imgSrcAllocInfo));
+            vmaSetAllocationName(vk.allocator, imgSrcAllocation, std::format("imgSrcAllocation[{}]", textureIndex).c_str());
             memcpy(imgSrcAllocInfo.pMappedData, textureKtx->pData, textureKtx->dataSize);
 
             // Creating a fence, used to wait for the command buffer to finish execution.
@@ -665,6 +713,10 @@ int main() {
             };
             UTIL_CHECK(vkQueueSubmit2(vk.queue, 1, &oneTimeSI, fenceOneTime));
             UTIL_CHECK(vkWaitForFences(vk.device, 1, &fenceOneTime, VK_TRUE, UINT64_MAX));
+
+            // After submitting the command buffer the source image buffer and the fence can be cleaned up.
+            vkDestroyFence(vk.device, fenceOneTime, nullptr);
+            vmaDestroyBuffer(vk.allocator, imgSrcBuffer, imgSrcAllocation);
 
             VkSamplerCreateInfo samplerCI = {
                 .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -918,7 +970,7 @@ int main() {
     }
 
     uint64_t lastTime = SDL_GetTicks();
-    glm::vec3 camPos = {0.f, 0.f, -6.f};
+    glm::vec3 camPos = {0.f, 0.f, -8.f};
     glm::vec3 objectRotations[SUZANNE_MODEL_COUNT] = {};
     uint32_t frameIndex = 0;
     uint32_t imageIndex = 0;
@@ -1162,7 +1214,6 @@ int main() {
         }
 
         if (shouldUpdateSwapchain) {
-            std::printf("[INFO]: Updating swapchain\n");
             UTIL_CHECK(vkDeviceWaitIdle(vk.device));
 
             VkSurfaceCapabilitiesKHR surfaceCaps = {};
@@ -1213,6 +1264,7 @@ int main() {
                 .usage = VMA_MEMORY_USAGE_AUTO,
             };
             UTIL_CHECK(vmaCreateImage(vk.allocator, &vk.depthImageCI, &allocCI, &vk.depthImage, &vk.depthImageAllocation, nullptr));
+            vmaSetAllocationName(vk.allocator, vk.depthImageAllocation, "vk.depthImageAllocation");
 
             VkImageViewCreateInfo viewCI = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -1259,6 +1311,7 @@ int main() {
 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
 	SDL_Quit();
 	vkDestroyDevice(vk.device, nullptr);
+	vkDestroyDebugUtilsMessengerEXT(vk.instance, vk.debugMessenger, nullptr);
 	vkDestroyInstance(vk.instance, nullptr);
 
     return 0;
