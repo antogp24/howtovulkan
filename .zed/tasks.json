@@ -5,4 +5,9 @@
     "command": "cmake",
     "args": ["--build", "cmake-build-debug", "--parallel"],
   },
+  {
+    "label": "run",
+    "command": "./cmake-build-debug/bin/howtovulkan",
+    "args": [],
+  },
 ]

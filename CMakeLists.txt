@@ -127,7 +127,6 @@ target_precompile_headers(${NAME} PRIVATE
 
   <array>
   <cassert>
-  <filesystem>
   <format>
   <print>
   <string>
